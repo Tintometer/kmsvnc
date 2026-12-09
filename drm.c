@@ -181,8 +181,28 @@ void drm_sync_noop(int drmfd)
 {
 }
 
+#define KMSVNC_FB_CACHE_LEN 4
+
+struct kmsvnc_fb_map {
+    uint32_t fb_id;
+    int prime_fd;
+    char *mapped;
+};
+
+static struct kmsvnc_fb_map fb_cache[KMSVNC_FB_CACHE_LEN];
+static int fb_cache_next = 0;
+static uint32_t fb_current = 0;
+static char fb_follow = 0;
+
 void drm_cleanup() {
     if (kmsvnc->drm) {
+        for (int i = 0; i < KMSVNC_FB_CACHE_LEN; i++) {
+            if (fb_cache[i].mapped && fb_cache[i].mapped != kmsvnc->drm->mapped) {
+                munmap(fb_cache[i].mapped, kmsvnc->drm->mmap_size);
+                close(fb_cache[i].prime_fd);
+            }
+            fb_cache[i].mapped = NULL;
+        }
 #ifndef DISABLE_KMSVNC_SCREEN_BLANK
         if (kmsvnc->drm->gamma && kmsvnc->drm->gamma->size && kmsvnc->drm->gamma->red && kmsvnc->drm->gamma->green && kmsvnc->drm->gamma->blue) {
             if (drmModeCrtcSetGamma(kmsvnc->drm->drm_master_fd ?: kmsvnc->drm->drm_fd, kmsvnc->drm->plane->crtc_id, kmsvnc->drm->gamma->size, kmsvnc->drm->gamma->red, kmsvnc->drm->gamma->green, kmsvnc->drm->gamma->blue)) perror("Failed to restore gamma");
@@ -633,7 +653,89 @@ static int drm_kmsbuf_prime() {
     drm->funcs->sync_start = &drm_sync_start;
     drm->funcs->sync_end = &drm_sync_end;
     drm->mmap_fd = drm->prime_fd;
+    fb_follow = 1;
     return 0;
+}
+
+// The scanout plane flips between several framebuffers (double/triple buffering).
+// Mapping only the first one shows a stale picture whenever another one is on screen,
+// so look up the plane's current framebuffer every frame and map each one once.
+static int fb_cache_slot_for_new() {
+    for (int i = 0; i < KMSVNC_FB_CACHE_LEN; i++) {
+        if (!fb_cache[i].mapped) return i;
+    }
+    for (int n = 0; n < KMSVNC_FB_CACHE_LEN; n++) {
+        int i = (fb_cache_next + n) % KMSVNC_FB_CACHE_LEN;
+        if (fb_cache[i].mapped != kmsvnc->drm->mapped) {
+            fb_cache_next = (i + 1) % KMSVNC_FB_CACHE_LEN;
+            munmap(fb_cache[i].mapped, kmsvnc->drm->mmap_size);
+            close(fb_cache[i].prime_fd);
+            fb_cache[i].mapped = NULL;
+            return i;
+        }
+    }
+    return -1;
+}
+
+void drm_follow_fb() {
+    struct kmsvnc_drm_data *drm = kmsvnc->drm;
+    if (!fb_follow || !drm->mapped) return;
+
+    if (!fb_current) {
+        fb_current = drm->mfb->fb_id;
+        fb_cache[0].fb_id = fb_current;
+        fb_cache[0].prime_fd = drm->prime_fd;
+        fb_cache[0].mapped = drm->mapped;
+    }
+
+    drmModePlane *plane = drmModeGetPlane(drm->drm_fd, drm->plane->plane_id);
+    if (!plane) return;
+    uint32_t fb_id = plane->fb_id;
+    drmModeFreePlane(plane);
+    if (!fb_id || fb_id == fb_current) return;
+
+    for (int i = 0; i < KMSVNC_FB_CACHE_LEN; i++) {
+        if (fb_cache[i].mapped && fb_cache[i].fb_id == fb_id) {
+            drm->mapped = fb_cache[i].mapped;
+            drm->prime_fd = fb_cache[i].prime_fd;
+            fb_current = fb_id;
+            return;
+        }
+    }
+
+    drmModeFB2 *fb = drmModeGetFB2(drm->drm_fd, fb_id);
+    if (!fb) return;
+    if (!fb->handles[0] || fb->width != drm->mfb->width || fb->height != drm->mfb->height ||
+        fb->pixel_format != drm->mfb->pixel_format || fb->modifier != drm->mfb->modifier ||
+        fb->pitches[0] != drm->mfb->pitches[0]) {
+        KMSVNC_DEBUG("Framebuffer %u does not match the template, not following it\n", fb_id);
+        drmModeFreeFB2(fb);
+        return;
+    }
+    int prime_fd = -1;
+    int err = drmPrimeHandleToFD(drm->drm_fd, fb->handles[0], O_RDWR, &prime_fd);
+    if (fb->handles[0] != drm->mfb->handles[0]) drmCloseBufferHandle(drm->drm_fd, fb->handles[0]);
+    drmModeFreeFB2(fb);
+    if (err < 0 || prime_fd < 0) return;
+
+    char *mapped = mmap(NULL, drm->mmap_size, PROT_READ, MAP_SHARED, prime_fd, 0);
+    if (mapped == MAP_FAILED) {
+        close(prime_fd);
+        return;
+    }
+    int slot = fb_cache_slot_for_new();
+    if (slot < 0) {
+        munmap(mapped, drm->mmap_size);
+        close(prime_fd);
+        return;
+    }
+    KMSVNC_DEBUG("Following framebuffer %u\n", fb_id);
+    fb_cache[slot].fb_id = fb_id;
+    fb_cache[slot].prime_fd = prime_fd;
+    fb_cache[slot].mapped = mapped;
+    drm->mapped = mapped;
+    drm->prime_fd = prime_fd;
+    fb_current = fb_id;
 }
 
 static int drm_kmsbuf_prime_vaapi() {

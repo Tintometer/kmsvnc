@@ -10,4 +10,5 @@
 void drm_cleanup();
 int drm_open();
 int drm_vendors();
+void drm_follow_fb();
 int drm_dump_cursor_plane(char **data, int *width, int *height);
